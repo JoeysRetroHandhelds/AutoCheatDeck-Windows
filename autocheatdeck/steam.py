@@ -59,6 +59,11 @@ def find_steam_path() -> str | None:
     return default if os.path.isdir(default) else None
 
 
+def play(appid: str) -> None:
+    """Ask Steam to start a game, as its Play button would (Steam starts first if it's closed)."""
+    os.startfile("steam://rungameid/{}".format(int(appid)))
+
+
 def library_folders(steam_path: str) -> list[str]:
     folders = [steam_path]
     vdf = os.path.join(steam_path, "steamapps", "libraryfolders.vdf")

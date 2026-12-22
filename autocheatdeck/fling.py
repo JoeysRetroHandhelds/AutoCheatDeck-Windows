@@ -5,6 +5,7 @@ import html
 import os
 import re
 import shutil
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -92,6 +93,17 @@ _EDITION = re.compile(
 _SUBTITLE = re.compile(r"\s*(?::|\s[\-\u2013\u2014]\s).*$")
 
 
+def _without_edition(name: str) -> str:
+    """The name without symbols, brackets and edition labels."""
+    cleaned = _BRACKETS.sub("", _SYMBOLS.sub("", name)).replace("\u2019", "'")
+    while True:
+        shorter = _EDITION.sub("", cleaned).strip()
+        if shorter == cleaned or not shorter:
+            break
+        cleaned = shorter
+    return re.sub(r"\s+", " ", cleaned).strip(" -:\u2013\u2014")
+
+
 def search_queries(name: str) -> list[str]:
     """What to search FLiNG for, best first: the store's name, then cleaned-up forms of it.
 
@@ -99,16 +111,8 @@ def search_queries(name: str) -> list[str]:
     Deluxe Edition"), so a search for the exact name often finds nothing. The last try drops a
     subtitle, which can match a related game; the user picks from the results anyway.
     """
-    queries = [name.strip()]
-    cleaned = _BRACKETS.sub("", _SYMBOLS.sub("", name)).replace("\u2019", "'")
-    while True:
-        shorter = _EDITION.sub("", cleaned).strip()
-        if shorter == cleaned or not shorter:
-            break
-        cleaned = shorter
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -:\u2013\u2014")
-    queries.append(cleaned)
-    queries.append(_SUBTITLE.sub("", cleaned).strip())
+    cleaned = _without_edition(name)
+    queries = [name.strip(), cleaned, _SUBTITLE.sub("", cleaned).strip()]
     unique: list[str] = []
     for query in queries:
         if query and query.lower() not in (q.lower() for q in unique):
@@ -117,12 +121,49 @@ def search_queries(name: str) -> list[str]:
 
 
 def search(name: str) -> list[dict]:
-    """Search FLiNG, retrying with cleaned-up names until something is found (at most 3 requests)."""
+    """Search FLiNG, retrying with cleaned-up names until something is found (at most 4 requests)."""
     for query in search_queries(name):
         results = parse_search(_fetch_text("{}/?{}".format(BASE_URL, urllib.parse.urlencode({"s": query}))))
         if results:
             return results
-    return []
+    return _page_by_name(_without_edition(name))
+
+
+def _page_by_name(name: str) -> list[dict]:
+    """The trainer page at the address FLiNG would give this game. Its search misses some games it
+    does have ("The Last of Us Part I")."""
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower().replace("'", "")).strip("-")
+    if not slug:
+        return []
+    url = "{}/trainer/{}-trainer/".format(BASE_URL, slug)
+    try:
+        found = parse_trainer_page(_fetch_text(url))["versions"]
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        found = []
+    return [{"url": url, "title": name + " Trainer"}] if found else []
+
+
+# Editions that are often a separate build of the game, with a trainer of their own.
+_SEPARATE_BUILD = re.compile(r"\b(Definitive|Enhanced|Anniversary|Special)\b", re.I)
+
+
+def _plain(title: str) -> str:
+    return re.sub(r"[\W_]+", "", title.replace("&", "and").casefold())
+
+
+def exact_match(name: str, results: list[dict]) -> dict | None:
+    """The one search result that is clearly this game's trainer, or None if that isn't certain."""
+    names = [name]
+    if not _SEPARATE_BUILD.search(name):
+        names.append(_without_edition(name))  # but never without a subtitle: that's another game
+    for candidate in names:
+        wanted = _plain(candidate)
+        found = [r for r in results if _plain(re.sub(r"\s+Trainer$", "", r["title"], flags=re.I)) == wanted]
+        if wanted and found:
+            return found[0] if len(found) == 1 else None
+    return None
 
 
 def list_versions(page_url: str) -> dict:

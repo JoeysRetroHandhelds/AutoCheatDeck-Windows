@@ -32,6 +32,21 @@ TITLE_FONT = ("Segoe UI Semibold", 15)
 COLUMNS = {"#0": "Game", "store": "Store", "trainer": "Trainer"}
 
 
+def neighbour(widget, others: list, direction: str):
+    """The control next to `widget` on screen in a direction, or None at the edge."""
+    x, y = widget.winfo_rootx(), widget.winfo_rooty()
+    places = [(other.winfo_rootx() - x, other.winfo_rooty() - y, other) for other in others]
+    if direction in ("left", "right"):
+        sign = 1 if direction == "right" else -1
+        found = [(dx * sign, 0, other) for dx, dy, other in places if dy == 0 and dx * sign > 0]
+    elif direction in ("up", "down"):
+        sign = 1 if direction == "down" else -1
+        found = [(dy * sign, abs(dx), other) for dx, dy, other in places if dy * sign > 0]
+    else:
+        return None
+    return min(found, key=lambda place: place[:2])[2] if found else None
+
+
 def sort_rows(rows: list, column: str, descending: bool) -> list:
     """Sort (game, trainer mark) rows by a column. Blank trainer cells stay last either way."""
     def text(row) -> str:
@@ -41,6 +56,10 @@ def sort_rows(rows: list, column: str, descending: bool) -> list:
     by_name = sorted(rows, key=lambda row: row[0].name.lower())
     ordered = sorted(by_name, key=text, reverse=descending)
     return [r for r in ordered if text(r)] + [r for r in ordered if not text(r)]
+
+
+CONFIRM = ("{}\n\nThis downloads a third-party Windows program from flingtrainer.com for {}. "
+           "Only use trainers you trust.")
 
 
 def launch_trainer(path: str) -> None:
@@ -84,6 +103,7 @@ class App:
         self._updating = False
         self._steam_toggling = False
         self._downloading: set[str] = set()  # games with a trainer download in progress
+        self._finding = False  # get_trainer is looking one up
 
         # Fixed title: a second launch finds this window by it and brings it to the front.
         root.title(WINDOW_TITLE)
@@ -415,14 +435,16 @@ class App:
             ttk.Label(self.detail, text=entry["title"], wraplength=self.px(360)).pack(anchor="w", pady=(16, 8))
             if library.game_updated(entry, game):
                 ttk.Label(self.detail, foreground="#b35900", wraplength=self.px(360),
-                          text="The game was updated since this trainer was installed. Trainers are made for "
-                               "specific game versions: if cheats stop working, check for a trainer update.").pack(
+                          text="The game was updated since this trainer was installed. If cheats stop working, "
+                               "check for a trainer update.").pack(
                     anchor="w", pady=(0, 8))
-            buttons = [
+            buttons = [("Play with trainer", lambda: self.play_with_trainer(game, entry["path"]))] \
+                if game.source == "Steam" else []
+            buttons += [
                 ("Launch trainer", lambda: self._launch_now(game.appid, entry["path"])),
-                ("Check for trainer update", lambda: self.check_trainer_update(game.appid)),
-                ("Find a different trainer", self.find_trainer),
-                ("Open trainer folder", lambda: os.startfile(os.path.dirname(entry["path"]))),
+                ("Check for update", lambda: self.check_trainer_update(game.appid)),
+                ("Other trainers", self.find_trainer),
+                ("Open folder", lambda: os.startfile(os.path.dirname(entry["path"]))),
                 ("Remove trainer", lambda: self.remove_trainer(game.appid)),
             ]
         elif defender.trainer_missing(entry):
@@ -436,11 +458,17 @@ class App:
             ]
         else:
             ttk.Label(self.detail, text="No trainer yet", foreground="#777").pack(anchor="w", pady=(16, 8))
-            buttons = [("Find trainer online", self.find_trainer)]
+            buttons = [("Get trainer", self.get_trainer), ("Search FLiNG yourself", self.find_trainer)]
         if game.source == "Manual":
             buttons.append(("Remove this game from the list", lambda: self.remove_manual_game(game)))
-        for label, command in buttons:
-            ttk.Button(self.detail, text=label, command=command).pack(fill="x", pady=4)
+        # Two to a row: with everything showing, one column is taller than the window.
+        grid = ttk.Frame(self.detail)
+        grid.pack(fill="x")
+        grid.columnconfigure((0, 1), weight=1, uniform="buttons")
+        for index, (label, command) in enumerate(buttons):
+            alone = index == len(buttons) - 1 and index % 2 == 0
+            ttk.Button(grid, text=label, command=command).grid(
+                row=index // 2, column=index % 2, columnspan=2 if alone else 1, sticky="ew", padx=2, pady=3)
         # Still shown without a trainer while the option is on, so it can always be turned off.
         if game.source == "Steam" and self.app_dir and (has_trainer or game.appid in self._steam_trainer_games):
             self._steam_launch_controls(game, has_trainer)
@@ -540,19 +568,73 @@ class App:
 
     # ---------- trainers ----------
 
-    def _launch_now(self, appid: str, path: str) -> None:
+    def play_with_trainer(self, game: steam.Game, path: str) -> None:
+        """Start the trainer, then the game through Steam. The trainer goes first so its administrator
+        prompt isn't hidden behind the game; it waits for the game by itself."""
+        # With the Steam launch option on, Steam starts the trainer.
+        if game.appid not in self._steam_trainer_games and not self._launch_now(game.appid, path):
+            return
+        try:
+            steam.play(game.appid)
+        except (OSError, ValueError) as e:
+            log.get().exception("could not start %s through Steam", game.appid)
+            self.msg.showerror("AutoCheatDeck", "Couldn't start the game through Steam: {}".format(e),
+                               parent=self.root)
+            return
+        log.get().info("asked Steam to start %s", game.appid)
+        self.set_status("Starting {} with its trainer...".format(game.name))
+
+    def _launch_now(self, appid: str, path: str) -> bool:
+        """Start a trainer. False (after telling the user) if it didn't start."""
         try:
             launch_trainer(path)
         except Exception as e:  # report every launch failure in the UI
             log.get().exception("could not start trainer %s", path)
             self.msg.showerror("AutoCheatDeck", defender.BLOCKED if defender.blocked(e) else str(e),
                                parent=self.root)
-            return
+            return False
         log.get().info("started trainer %s", path)
         game = self.by_id.get(appid)
         self.set_status("Started trainer for {}".format(game.name if game else appid))
         # Only Steam records play times; launching a trainer counts as playing for the others.
         self._record_played({appid}, int(time.time()))
+        return True
+
+    def get_trainer(self) -> None:
+        """Find the selected game's newest trainer and offer it; show the list when it isn't clear
+        which trainer is the right one."""
+        game = self.by_id.get(self.selected_appid() or "")
+        if not game or self._finding:
+            return
+        self._finding = True
+
+        def finished() -> None:
+            self._finding = False
+
+        def work() -> tuple[list[dict], dict | None, dict | None]:
+            results = fling.search(game.name)
+            page = fling.exact_match(game.name, results)
+            versions = fling.list_versions(page["url"])["versions"] if page else []
+            return results, page, versions[0] if versions else None
+
+        def done(found: tuple[list[dict], dict | None, dict | None]) -> None:
+            finished()
+            self.set_status("")
+            if self.hidden:  # closed to the tray meanwhile: a dialog couldn't be seen
+                return
+            results, page, version = found
+            if page and version:
+                answer = self.msg.askyesnocancel("Download trainer?", CONFIRM.format(
+                    version["title"], game.name) + "\n\nYes: download it\nNo: choose another trainer or version",
+                    parent=self.root)
+                if answer is None:
+                    return
+                if answer:
+                    self.install_trainer(game, page, version)
+                    return
+            TrainerFinder(self, game, results)
+
+        self.run_bg(work, done, "Looking for {}'s trainer...".format(game.name), failed=finished)
 
     def find_trainer(self) -> None:
         game = self.by_id.get(self.selected_appid() or "")
@@ -711,7 +793,7 @@ class App:
         else:
             state = "No controller detected (on a ROG Ally, switch Control mode to Gamepad)"
         self.controller_hint.configure(
-            text="{}.  A / Enter select   B / Esc back   Y find trainer   X launch trainer   "
+            text="{}.  A / Enter select   B / Esc back   Y get trainer   X launch trainer   "
                  "LB/RB page".format(state))
 
     def _on_key(self, event) -> str | None:
@@ -753,7 +835,10 @@ class App:
                 self.tree.selection_set(focused)
                 self.tree.see(focused)
         elif name == "y":
-            self.find_trainer()
+            if self.cfg.game(self.selected_appid() or ""):
+                self.find_trainer()
+            else:
+                self.get_trainer()
         elif name == "x":
             appid = self.selected_appid() or ""
             entry = self.cfg.game(appid)
@@ -765,15 +850,13 @@ class App:
             elif widget is None:
                 self.tree.focus_set()
         elif widget in detail:
-            index = detail.index(widget)
+            target = neighbour(widget, detail, name)
             if name == "a":
                 widget.invoke()
-            elif name in ("left", "b"):
+            elif target:
+                target.focus_set()
+            elif name in ("left", "b", "up"):
                 self.tree.focus_set()
-            elif name == "down" and index + 1 < len(detail):
-                detail[index + 1].focus_set()
-            elif name == "up":
-                (detail[index - 1] if index > 0 else self.tree).focus_set()
             elif name == "right":
                 bottom = self._focusables(self.update_frame)
                 if bottom:
@@ -934,7 +1017,8 @@ class App:
 class TrainerFinder(tk.Toplevel):
     """Search FLiNG, pick a trainer page, pick a version, confirm."""
 
-    def __init__(self, app: App, game: steam.Game):
+    def __init__(self, app: App, game: steam.Game, results: list[dict] | None = None):
+        """`results`: search results already at hand, so the game's name isn't searched again."""
         super().__init__(app.root)
         self.app = app
         self.game = game
@@ -964,7 +1048,10 @@ class TrainerFinder(tk.Toplevel):
         ttk.Button(buttons, text="Select", command=self.choose).pack(side="right")
         ttk.Button(buttons, text="Cancel", command=self.close).pack(side="right", padx=8)
 
-        self.search()
+        if results is None:
+            self.search()
+        else:
+            self._show_results(results)
 
     def close(self) -> None:
         self.destroy()
@@ -1027,6 +1114,9 @@ class TrainerFinder(tk.Toplevel):
             self.listbox.selection_set(0)
         self.listbox.focus_set()
 
+    def _show_results(self, results: list[dict]) -> None:
+        self._show("Pick the trainer for your game:", results, "No trainers found")
+
     def search(self) -> None:
         self.page = None
         self.back.pack_forget()
@@ -1037,7 +1127,7 @@ class TrainerFinder(tk.Toplevel):
         self.items = []
         self.listbox.delete(0, "end")
         show, failed = self._latest(
-            lambda results: self._show("Pick the trainer for your game:", results, "No trainers found"),
+            self._show_results,
             lambda error: self._failed(error, "The search failed. Press Search to try again."))
         self.app.run_bg(lambda: fling.search(query), show, on_error=failed)
 
@@ -1065,8 +1155,7 @@ class TrainerFinder(tk.Toplevel):
             return
         if self.app.msg.askyesno(
             "Download trainer?",
-            "{}\n\nThis downloads a third-party Windows program from flingtrainer.com for {}. "
-            "Only use trainers you trust.".format(item["title"], self.game.name),
+            CONFIRM.format(item["title"], self.game.name),
             parent=self,
         ):
             self.app.install_trainer(self.game, self.page, item)

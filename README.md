@@ -5,8 +5,8 @@ A portable app that finds [FLiNG](https://flingtrainer.com) trainers for your in
 ## Use
 
 1. Download `AutoCheatDeck-win64.zip` from the [latest release](https://github.com/JoeysRetroHandhelds/AutoCheatDeck-Windows/releases/latest), unzip it anywhere and run `AutoCheatDeck\AutoCheatDeck.exe`. Settings and trainers are stored in the `data` folder inside it, so the whole folder is portable.
-2. Pick a game, press **Find trainer online**, choose the trainer and version.
-3. Start your game, then press **Launch trainer** (or **X** on a controller). FLiNG trainers are built to run as administrator, so Windows may show a UAC prompt.
+2. Pick a game and press **Get trainer**. When FLiNG clearly has that game, the newest trainer is offered straight away; otherwise you pick from a list. **Search FLiNG yourself** always shows the list.
+3. For a Steam game, press **Play with trainer** to start both. For any other game, start it yourself, then press **Launch trainer** (or **X** on a controller). FLiNG trainers are built to run as administrator, so Windows may show a UAC prompt.
 4. Closing the window keeps AutoCheatDeck in the system tray; quit from the tray icon's menu. Opening AutoCheatDeck again (shortcut, Start menu, Xbox app) or clicking the tray icon shows the window.
 
 Games are listed most recently played first; click a column heading to sort by it (click again to reverse, a third time for the default order). The list includes Steam games, Xbox app / Game Pass games (installed in any Xbox games folder, on any drive), and anything you add with **Add game** (pick the game's .exe: DRM-free, GOG, Epic, emulators...). For Xbox and added games, "last played" is when you last launched their trainer.
@@ -21,7 +21,7 @@ AutoCheatDeck does nothing in the background: no game detection and no timers. W
 
 ### Controller
 
-The whole app works with an Xbox-style controller or the keyboard (arrows, Enter, Esc, Page Up/Down): D-pad or left stick to move, **A** select, **B** back, **Y** find a trainer for the selected game, **X** launch its trainer, **LB/RB** page through the list. Controllers have to be polled, so the controller is only read while an AutoCheatDeck window (or one of its dialogs) has focus: it never reacts to buttons pressed in a game.
+The whole app works with an Xbox-style controller or the keyboard (arrows, Enter, Esc, Page Up/Down): D-pad or left stick to move, **A** select, **B** back, **Y** get a trainer for the selected game, **X** launch its trainer, **LB/RB** page through the list. Controllers have to be polled, so the controller is only read while an AutoCheatDeck window (or one of its dialogs) has focus: it never reacts to buttons pressed in a game.
 
 ### Using the trainer
 
@@ -49,5 +49,7 @@ python main.py
 python -m unittest discover -s tests -t .
 python -m PyInstaller --onedir --noconsole --name AutoCheatDeck main.py
 ```
+
+`python tools/check_fling.py` checks that trainers can still be downloaded from FLiNG; the `fling-check` workflow runs it every day for this app and the Decky plugin.
 
 Releasing: write `docs/releases/vX.Y.Z.md` (the release notes users read), set `autocheatdeck/__init__.py` to the same version, then push a `vX.Y.Z` tag. CI builds, signs and publishes the release. Signing needs the `RELEASE_SIGNING_KEY` repository secret (a tag build fails without it).
