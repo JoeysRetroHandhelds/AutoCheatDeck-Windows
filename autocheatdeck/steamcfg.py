@@ -206,22 +206,23 @@ def start_steam(steam_path: str) -> None:
     subprocess.Popen([os.path.join(steam_path, "steam.exe")], cwd=steam_path, close_fds=True, creationflags=flags)
 
 
-def games_with_trainer() -> set[str]:
-    """The Steam games whose launch options start their trainer. Read-only, so it works while
-    Steam runs (what Steam has in memory matches the file for options it didn't change itself)."""
+def games_with_trainer() -> dict[str, str]:
+    """The Steam games whose launch options start their trainer: {appid: the AutoCheatDeck.exe they
+    run}. Read-only, so it works while Steam runs (what Steam has in memory matches the file for
+    options it didn't change itself)."""
     steam_path = steam.find_steam_path()
     if not steam_path:
-        return set()
+        return {}
     try:
         apps = _app_root(steam.parse_vdf(read(config_path(steam_path))))
     except OSError:
-        return set()
-    found = set()
+        return {}
+    found = {}
     for appid, app in apps.items():
         if isinstance(app, dict):
             options = next((v for k, v in app.items() if k.lower() == "launchoptions" and isinstance(v, str)), "")
             if is_ours(options, appid):
-                found.add(appid)
+                found[appid] = options.split('"')[1]
     return found
 
 
@@ -232,8 +233,9 @@ def _app_root(data: dict) -> dict:
     return node
 
 
-def set_trainer_with_game(appid: str, on: bool, exe_path: str) -> None:
-    """Turn it on or off: closes Steam if it's running, edits the launch options, starts Steam again."""
+def set_trainer_with_game(appids: list[str], on: bool, exe_path: str) -> None:
+    """Turn it on or off (on again also points it at exe_path): closes Steam if it's running, edits
+    the games' launch options, starts Steam again."""
     steam_path = steam.find_steam_path()
     if not steam_path:
         raise OSError("Steam isn't installed.")
@@ -242,11 +244,14 @@ def set_trainer_with_game(appid: str, on: bool, exe_path: str) -> None:
     if was_running:
         quit_steam(steam_path)
     try:
-        text = read(path)
-        current = get_launch_options(text, appid)
-        new = with_trainer(current, exe_path, appid) if on else without_trainer(current)
-        if new != current:
-            write(path, set_launch_options(text, appid, new))
+        before = text = read(path)
+        for appid in appids:
+            current = get_launch_options(text, appid)
+            new = with_trainer(current, exe_path, appid) if on else without_trainer(current)
+            if new != current:
+                text = set_launch_options(text, appid, new)
+        if text != before:
+            write(path, text)
     finally:
         if was_running:
             start_steam(steam_path)

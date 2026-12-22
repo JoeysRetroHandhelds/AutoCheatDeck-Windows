@@ -109,24 +109,36 @@ class SteamTest(unittest.TestCase):
     def test_turn_on_and_off_while_steam_is_closed(self):
         with mock.patch.object(steamcfg, "steam_running", return_value=False), \
                 mock.patch.object(steamcfg, "quit_steam") as quit_steam:
-            steamcfg.set_trainer_with_game("100", True, EXE)
-            self.assertEqual(steamcfg.games_with_trainer(), {"100"})
-            steamcfg.set_trainer_with_game("100", False, EXE)
+            steamcfg.set_trainer_with_game(["100"], True, EXE)
+            self.assertEqual(steamcfg.games_with_trainer(), {"100": EXE})
+            steamcfg.set_trainer_with_game(["100"], False, EXE)
         quit_steam.assert_not_called()
         with open(self.path, encoding="utf-8", newline="") as f:
             self.assertEqual(f.read(), CONFIG)  # back to exactly what it was
         with open(self.path + ".autocheatdeck-backup", encoding="utf-8", newline="") as f:
             self.assertEqual(f.read(), CONFIG)  # the backup is the file before the first change
-        self.assertEqual(steamcfg.games_with_trainer(), set())
+        self.assertEqual(steamcfg.games_with_trainer(), {})
 
     def test_steam_is_closed_and_started_again(self):
         with mock.patch.object(steamcfg, "steam_running", return_value=True), \
                 mock.patch.object(steamcfg, "quit_steam") as quit_steam, \
                 mock.patch.object(steamcfg, "start_steam") as start_steam:
-            steamcfg.set_trainer_with_game("200", True, EXE)
+            steamcfg.set_trainer_with_game(["200"], True, EXE)
         quit_steam.assert_called_once()
         start_steam.assert_called_once()
-        self.assertEqual(steamcfg.games_with_trainer(), {"200"})
+        self.assertEqual(steamcfg.games_with_trainer(), {"200": EXE})
+
+    def test_moved_copy_is_pointed_at_the_new_place(self):
+        with mock.patch.object(steamcfg, "steam_running", return_value=False):
+            steamcfg.set_trainer_with_game(["100", "200"], True, EXE)
+            steamcfg.set_trainer_with_game(["100", "200"], True, "E:\\New Place\\AutoCheatDeck.exe")
+            self.assertEqual(steamcfg.games_with_trainer(), dict.fromkeys(
+                ("100", "200"), "E:\\New Place\\AutoCheatDeck.exe"))
+            steamcfg.set_trainer_with_game(["100", "200"], False, "")
+        with open(self.path, encoding="utf-8", newline="") as f:
+            text = f.read()
+        self.assertEqual(steamcfg.get_launch_options(text, "100"), steamcfg.get_launch_options(CONFIG, "100"))
+        self.assertNotIn("New Place", text)
 
     def test_steam_restarts_even_if_the_edit_fails(self):
         with open(self.path, "w", encoding="utf-8") as f:
@@ -135,7 +147,7 @@ class SteamTest(unittest.TestCase):
                 mock.patch.object(steamcfg, "quit_steam"), \
                 mock.patch.object(steamcfg, "start_steam") as start_steam:
             with self.assertRaises(OSError):
-                steamcfg.set_trainer_with_game("100", True, EXE)
+                steamcfg.set_trainer_with_game(["100"], True, EXE)
         start_steam.assert_called_once()
 
     def test_account_from_login_users(self):

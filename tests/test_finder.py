@@ -169,14 +169,15 @@ class SteamOptionTest(unittest.TestCase):
                          _steam_trainer_games={"1"} if option_on else set())
         fake.selected_appid.return_value = "1"
         fake._focusables.return_value = []
+        fake._has_newer.return_value = False
         fake.cfg.game.return_value = {"title": "T", "path": __file__} if installed else None
         with mock.patch.object(app, "ttk"):
             app.App._show_selected(fake)
         return fake._steam_launch_controls
 
     def test_box_stays_while_the_option_is_on(self):
-        self.controls(installed=False, option_on=True).assert_called_once_with(GAME, False)
-        self.controls(installed=True, option_on=False).assert_called_once_with(GAME, True)
+        self.controls(installed=False, option_on=True).assert_called_once_with(GAME)
+        self.controls(installed=True, option_on=False).assert_called_once_with(GAME)
         self.controls(installed=False, option_on=False).assert_not_called()
 
 

@@ -104,6 +104,9 @@ class App:
         self._steam_toggling = False
         self._downloading: set[str] = set()  # games with a trainer download in progress
         self._finding = False  # get_trainer is looking one up
+        self._newest: dict[str, str] = {}  # newest trainer title per game, from the last update check
+        self._checking = False  # check_all_trainers is running
+        self._steam_moved: list[str] = []  # games whose Steam option runs a copy that isn't there any more
 
         # Fixed title: a second launch finds this window by it and brings it to the front.
         root.title(WINDOW_TITLE)
@@ -262,6 +265,7 @@ class App:
         self.root.focus_force()
         self.tree.focus_set()
         self._remove_widget_leftovers()
+        self._offer_steam_repair()
 
     def quit(self) -> None:
         self._hidden_signal.set(True)
@@ -278,8 +282,11 @@ class App:
         self.search = tk.StringVar()
         self.search.trace_add("write", lambda *_: self._fill_list())
         ttk.Label(top, text="Filter:").pack(side="left", padx=(24, 6))
-        self.filter_entry = ttk.Entry(top, textvariable=self.search, width=28)
+        self.filter_entry = ttk.Entry(top, textvariable=self.search, width=17)
         self.filter_entry.pack(side="left")
+        self.only_trainers = tk.BooleanVar(value=bool(self.cfg.data.get("onlyWithTrainer")))
+        ttk.Checkbutton(top, text="With trainer", variable=self.only_trainers,
+                        command=self._toggle_only_trainers).pack(side="left", padx=(8, 0))
         ttk.Button(top, text="Refresh", command=self.refresh_games).pack(side="left", padx=6)
         ttk.Button(top, text="Add game", command=self.add_game).pack(side="left")
 
@@ -313,6 +320,7 @@ class App:
         ttk.Checkbutton(bottom, text="Start with Windows (in tray)", variable=self.startup_on,
                         command=self._toggle_startup).pack(side="left")
         ttk.Button(bottom, text="Send logs", command=self.send_logs).pack(side="right")
+        ttk.Button(bottom, text="Check all trainers", command=self.check_all_trainers).pack(side="right", padx=6)
 
         updates = ttk.Frame(self.root, padding=(12, 0, 12, 8))
         updates.pack(fill="x")
@@ -367,7 +375,7 @@ class App:
         needle = self.search.get().strip().lower()
         self.tree.delete(*self.tree.get_children())
         rows = [(game, self._trainer_mark(game)) for game in self.games
-                if not needle or needle in game.name.lower()]
+                if needle in game.name.lower() and (not self.only_trainers.get() or self.cfg.game(game.appid))]
         if self._sort:
             column, descending = self._sort
             rows = sort_rows(rows, column, descending)
@@ -382,11 +390,21 @@ class App:
             self.tree.see(selected)
         self._show_selected()
 
+    def _toggle_only_trainers(self) -> None:
+        self.cfg.data["onlyWithTrainer"] = self.only_trainers.get()
+        self.cfg.save()
+        self._fill_list()
+
     def _trainer_mark(self, game: steam.Game) -> str:
         entry = self.cfg.game(game.appid)
         if entry and os.path.isfile(entry.get("path", "")):
+            if self._has_newer(game.appid, entry):
+                return "Update"
             return "Game updated" if library.game_updated(entry, game) else "Ready"
         return "Missing" if defender.trainer_missing(entry) else ""
+
+    def _has_newer(self, appid: str, entry: dict) -> bool:
+        return self._newest.get(appid, entry["title"]) != entry["title"]
 
     def _sort_by(self, column: str) -> None:
         """Click a heading: ascending, then descending, then back to most recently played."""
@@ -423,7 +441,8 @@ class App:
             self.tree.focus_set()
         game = self.by_id.get(appid or "")
         if not game:
-            ttk.Label(self.detail, text="Select a game", foreground="#777").pack(anchor="w", pady=20)
+            hint = "Select a game" if self.tree.get_children() or not self.games else "No games match the filter"
+            ttk.Label(self.detail, text=hint, foreground="#777").pack(anchor="w", pady=20)
             return
         ttk.Label(self.detail, text=game.name, style="Title.TLabel", wraplength=self.px(360)).pack(
             anchor="w", pady=(8, 2))
@@ -433,7 +452,11 @@ class App:
         has_trainer = bool(entry and os.path.isfile(entry.get("path", "")))
         if has_trainer:
             ttk.Label(self.detail, text=entry["title"], wraplength=self.px(360)).pack(anchor="w", pady=(16, 8))
-            if library.game_updated(entry, game):
+            newer = self._has_newer(game.appid, entry)
+            if newer:
+                ttk.Label(self.detail, text="Newer: {}".format(self._newest[game.appid]), foreground="#b35900",
+                          wraplength=self.px(360)).pack(anchor="w", pady=(0, 8))
+            elif library.game_updated(entry, game):
                 ttk.Label(self.detail, foreground="#b35900", wraplength=self.px(360),
                           text="The game was updated since this trainer was installed. If cheats stop working, "
                                "check for a trainer update.").pack(
@@ -442,11 +465,15 @@ class App:
                 if game.source == "Steam" else []
             buttons += [
                 ("Launch trainer", lambda: self._launch_now(game.appid, entry["path"])),
-                ("Check for update", lambda: self.check_trainer_update(game.appid)),
+                ("Get update" if newer else "Check for update", lambda: self.check_trainer_update(game.appid)),
                 ("Other trainers", self.find_trainer),
                 ("Open folder", lambda: os.startfile(os.path.dirname(entry["path"]))),
-                ("Remove trainer", lambda: self.remove_trainer(game.appid)),
             ]
+            if self._older_exe(game.appid, entry):
+                buttons.append(("Previous version", lambda: self.restore_older(game)))
+            buttons.append(("Remove trainer", lambda: self.remove_trainer(game.appid)))
+            if game.source == "Steam" and self.app_dir:
+                buttons.append(("Copy Steam option", lambda: self.copy_steam_launch(game)))
         elif defender.trainer_missing(entry):
             ttk.Label(self.detail, text=entry.get("title", ""), wraplength=self.px(360)).pack(anchor="w", pady=(16, 4))
             ttk.Label(self.detail, text=defender.MISSING, foreground="#b35900", wraplength=self.px(360)).pack(
@@ -456,6 +483,8 @@ class App:
                 ("Download again", lambda: self.redownload_trainer(game.appid)),
                 ("Remove trainer", lambda: self.remove_trainer(game.appid)),
             ]
+            if self._older_exe(game.appid, entry):
+                buttons.append(("Previous version", lambda: self.restore_older(game)))
         else:
             ttk.Label(self.detail, text="No trainer yet", foreground="#777").pack(anchor="w", pady=(16, 8))
             buttons = [("Get trainer", self.get_trainer), ("Search FLiNG yourself", self.find_trainer)]
@@ -471,15 +500,12 @@ class App:
                 row=index // 2, column=index % 2, columnspan=2 if alone else 1, sticky="ew", padx=2, pady=3)
         # Still shown without a trainer while the option is on, so it can always be turned off.
         if game.source == "Steam" and self.app_dir and (has_trainer or game.appid in self._steam_trainer_games):
-            self._steam_launch_controls(game, has_trainer)
+            self._steam_launch_controls(game)
 
-    def _steam_launch_controls(self, game: steam.Game, has_trainer: bool) -> None:
+    def _steam_launch_controls(self, game: steam.Game) -> None:
         on = tk.BooleanVar(value=game.appid in self._steam_trainer_games)
         ttk.Checkbutton(self.detail, text="Start the trainer when I play this game in Steam", variable=on,
                         command=lambda: self.toggle_steam_launch(game, on)).pack(anchor="w", pady=(12, 0))
-        if has_trainer:
-            ttk.Button(self.detail, text="Copy the Steam launch option",
-                       command=lambda: self.copy_steam_launch(game)).pack(fill="x", pady=4)
 
     def copy_steam_launch(self, game: steam.Game) -> None:
         self.root.clipboard_clear()
@@ -487,12 +513,40 @@ class App:
         self.set_status("Copied. In Steam: right-click {} > Properties > Launch Options, and paste.".format(game.name))
 
     def _load_steam_launch(self) -> None:
-        def done(found: set[str]) -> None:
-            self._steam_trainer_games = found
+        def done(found: dict[str, str]) -> None:
+            self._steam_trainer_games = set(found)
+            self._steam_moved = [appid for appid, exe in found.items() if not os.path.isfile(exe)]
             self._show_selected()
+            self._offer_steam_repair()
 
         self.run_bg(steamcfg.games_with_trainer, done,
                     on_error=lambda e: log.get().warning("steam launch options: %s", e))
+
+    def _offer_steam_repair(self) -> None:
+        """After the app's folder was moved, Steam can't start the games that run it: offer to fix them."""
+        if not self._steam_moved or self.hidden or self._steam_toggling:
+            return
+        appids, self._steam_moved = self._steam_moved, []  # asked once per start
+        names = "\n".join(self.by_id[a].name if a in self.by_id else a for a in appids[:8])
+        if len(appids) > 8:
+            names += "\n..."
+        if not self.msg.askyesno(
+                "AutoCheatDeck", "AutoCheatDeck was moved, so Steam can't start these games any more:\n\n{}\n\n"
+                "Point Steam at this copy? Steam will close and open again if it's running.".format(names),
+                parent=self.root):
+            return
+        self._steam_toggling = True
+
+        def finished() -> None:
+            self._steam_toggling = False
+
+        def done(_: None) -> None:
+            finished()
+            log.get().info("steam launch options pointed at this copy: %s", ", ".join(appids))
+            self.set_status("Steam starts those games again.")
+
+        self.run_bg(lambda: steamcfg.set_trainer_with_game(appids, True, sys.executable), done,
+                    "Updating Steam's launch options...", failed=finished)
 
     def toggle_steam_launch(self, game: steam.Game, var: tk.BooleanVar) -> None:
         want = var.get()
@@ -518,7 +572,7 @@ class App:
             self.set_status("{}: the trainer now {} with the game.".format(
                 game.name, "starts" if want else "no longer starts"))
 
-        self.run_bg(lambda: steamcfg.set_trainer_with_game(game.appid, want, sys.executable), done,
+        self.run_bg(lambda: steamcfg.set_trainer_with_game([game.appid], want, sys.executable), done,
                     "Updating {}'s Steam launch options...".format(game.name), failed=finished)
 
     def _record_played(self, appids: set[str], when: int) -> None:
@@ -544,6 +598,8 @@ class App:
         manual = [e for e in self.cfg.data.get("manualGames", []) if e["id"] != appid]
         manual.append({"id": appid, "name": name.strip(), "dir": folder})
         self.cfg.data["manualGames"] = manual
+        self.cfg.data["onlyWithTrainer"] = False  # or the new game would be left out of the list
+        self.only_trainers.set(False)
         self.cfg.save()
         self._select_after_load = appid
         self.refresh_games()
@@ -561,6 +617,7 @@ class App:
                 self.msg.showerror("AutoCheatDeck", "Close the trainer before removing the game.", parent=self.root)
                 return
             shutil.rmtree(folder + ".removing", ignore_errors=True)
+        shutil.rmtree(fling.older_dir(folder), ignore_errors=True)
         self.cfg.data["manualGames"] = [e for e in self.cfg.data.get("manualGames", []) if e["id"] != game.appid]
         self.cfg.data["games"].pop(game.appid, None)
         self.cfg.save()
@@ -647,15 +704,22 @@ class App:
             self.set_status("Already downloading a trainer for {}".format(game.name))
             return
         self._downloading.add(game.appid)
+        old = self.cfg.game(game.appid) or {}
+        # Keep the trainer being replaced, unless it's gone or this is the same version again.
+        keep = os.path.isfile(old.get("path", "")) and old.get("title") != version["title"]
+        previous = {k: v for k, v in old.items() if k != "previous"} if keep else old.get("previous")
 
         def done(result: dict) -> None:
             self._downloading.discard(game.appid)
+            if old.get("pageUrl") != page["url"]:
+                self._newest.pop(game.appid, None)  # that was about the other page's trainer
             self.cfg.set_game(game.appid, {
                 "title": version["title"],
                 "pageUrl": page["url"],
                 "path": result["path"],
                 "sha256": result["sha256"],
                 "gameBuild": game.build,  # the game version this trainer was installed for
+                **({"previous": previous} if previous else {}),
             })
             self.set_status("Installed {}".format(version["title"]))
             self._fill_list()
@@ -672,9 +736,52 @@ class App:
                     parent=self.root,
                 )
 
-        self.run_bg(lambda: fling.download(version["url"], page["url"], target), done,
+        self.run_bg(lambda: fling.download(version["url"], page["url"], target, keep), done,
                     "Downloading {}...".format(version["title"]),
                     failed=lambda: self._downloading.discard(game.appid))
+
+    def check_all_trainers(self) -> None:
+        """Look up every installed trainer's newest version and mark the games that have a newer one."""
+        if self._checking:
+            return
+        todo = [(game, entry) for game in self.games
+                if (entry := self.cfg.game(game.appid)) and entry.get("pageUrl")]
+        if not todo:
+            self.set_status("No trainers to check yet.")
+            return
+        self._checking = True
+
+        def work() -> tuple[dict[str, str], int]:
+            newest, failed = {}, 0
+            for number, (game, entry) in enumerate(todo, 1):  # one at a time, to go easy on the site
+                text = "Checking trainers: {} of {} ({})".format(number, len(todo), game.name)
+                self.post(lambda text=text: self.set_status(text))
+                try:
+                    newest[game.appid] = fling.list_versions(entry["pageUrl"])["versions"][0]["title"]
+                except Exception as e:  # one page failing must not stop the rest
+                    log.get().warning("trainer check failed for %s: %r", game.appid, e)
+                    failed += 1
+            return newest, failed
+
+        def done(result: tuple[dict[str, str], int]) -> None:
+            self._checking = False
+            newest, failed = result
+            checked = {game.appid: entry["pageUrl"] for game, entry in todo}
+            newest = {appid: title for appid, title in newest.items()  # leave out trainers changed meanwhile
+                      if (self.cfg.game(appid) or {}).get("pageUrl") == checked[appid]}
+            self._newest.update(newest)
+            self._fill_list()
+            count = sum(1 for appid in newest
+                        if (entry := self.cfg.game(appid)) and self._has_newer(appid, entry))
+            text = "{} with an update, marked Update in the list.".format(count) if count else "No updates found."
+            if failed:
+                text += " {} couldn't be checked.".format(failed)
+            self.set_status(text)
+
+        def stopped() -> None:
+            self._checking = False
+
+        self.run_bg(work, done, failed=stopped)
 
     def check_trainer_update(self, appid: str) -> None:
         entry = self.cfg.game(appid)
@@ -689,6 +796,7 @@ class App:
                                    "FLiNG page.", parent=self.root)
                 return
             latest = detail["versions"][0]
+            self._newest[appid] = latest["title"]
             if latest["title"] == entry["title"]:
                 # Nothing newer: accept this game version for the current trainer (clears the warning).
                 if library.game_updated(entry, game):
@@ -698,6 +806,8 @@ class App:
             elif self.msg.askyesno("AutoCheatDeck", "Newer trainer available:\n\n{}\n\nDownload it?".format(
                     latest["title"]), parent=self.root):
                 self.install_trainer(game, {"url": entry["pageUrl"]}, latest)
+            else:
+                self._fill_list()  # now marked Update
 
         self.run_bg(lambda: fling.list_versions(entry["pageUrl"]), done, "Checking trainer...")
 
@@ -720,6 +830,32 @@ class App:
 
         self.run_bg(lambda: fling.list_versions(entry["pageUrl"]), done, "Looking up the trainer...")
 
+    def _older_exe(self, appid: str, entry: dict | None) -> str | None:
+        """The kept previous trainer's exe, if there is one."""
+        path = ((entry or {}).get("previous") or {}).get("path", "")
+        target = os.path.join(config.trainers_dir(), appid)
+        if not path.startswith(target + os.sep):
+            return None
+        kept = fling.older_dir(target) + path[len(target):]
+        return kept if os.path.isfile(kept) else None
+
+    def restore_older(self, game: steam.Game) -> None:
+        """Swap the current trainer with the one it replaced (doing it again swaps them back)."""
+        entry = self.cfg.game(game.appid)
+        if not self._older_exe(game.appid, entry) or game.appid in self._downloading:
+            return
+        try:
+            fling.swap_older(os.path.join(config.trainers_dir(), game.appid))
+        except (OSError, ValueError) as e:
+            self.msg.showerror("AutoCheatDeck", str(e), parent=self.root)
+            return
+        current = {k: v for k, v in entry.items() if k != "previous"}
+        self.cfg.set_game(game.appid, dict(entry["previous"], previous=current))
+        if current.get("pageUrl") != entry["previous"].get("pageUrl"):
+            self._newest.pop(game.appid, None)
+        self.set_status("Now using {}".format(entry["previous"]["title"]))
+        self._fill_list()
+
     def remove_trainer(self, appid: str) -> None:
         if not self.msg.askyesno("AutoCheatDeck", "Remove this game's trainer?", parent=self.root):
             return
@@ -734,6 +870,7 @@ class App:
                 self.msg.showerror("AutoCheatDeck", "Close the trainer before removing it.", parent=self.root)
                 return
             shutil.rmtree(doomed, ignore_errors=True)
+        shutil.rmtree(fling.older_dir(folder), ignore_errors=True)
         self.cfg.set_game(appid, None)
         self._fill_list()
         if appid in self._steam_trainer_games:

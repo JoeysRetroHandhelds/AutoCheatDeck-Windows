@@ -22,6 +22,12 @@ def trainers_dir() -> str:
     return os.path.join(data_dir(), "trainers")
 
 
+def _here(path: str, appid: str, trainers: str) -> str:
+    """A saved trainer path, pointed at this copy's trainers folder: the app's folder can be moved."""
+    _, found, inside = path.replace("/", "\\").rpartition("\\data\\trainers\\{}\\".format(appid))
+    return os.path.join(trainers, appid, inside) if found else path
+
+
 DEFAULTS = {"games": {}, "launchDelay": 5, "checkUpdates": True}
 
 
@@ -39,6 +45,11 @@ class Config:
             self.data.update(saved)
         if not isinstance(self.data.get("games"), dict):
             self.data["games"] = {}
+        trainers = os.path.join(os.path.dirname(self.path), "trainers")
+        for appid, entry in self.data["games"].items():
+            for trainer in (entry, entry.get("previous")) if isinstance(entry, dict) else ():
+                if isinstance(trainer, dict) and isinstance(trainer.get("path"), str):
+                    trainer["path"] = _here(trainer["path"], appid, trainers)
 
     def save(self) -> None:
         with self._lock:

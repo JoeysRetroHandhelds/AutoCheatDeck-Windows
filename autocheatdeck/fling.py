@@ -184,8 +184,33 @@ def file_name(url: str) -> str:
     return re.split(r"[\\/]", urllib.parse.unquote(urllib.parse.urlparse(url).path))[-1]
 
 
-def download(download_url: str, page_url: str, target_dir: str) -> dict:
-    """Download a trainer into target_dir (replacing its contents) and return the exe path."""
+def older_dir(target_dir: str) -> str:
+    """Where the trainer that target_dir's replaced is kept."""
+    return target_dir + ".older"
+
+
+def swap_older(target_dir: str) -> None:
+    """Put the kept trainer back in target_dir, and keep the current one in its place."""
+    older, current = older_dir(target_dir), target_dir + ".swap"
+    shutil.rmtree(current, ignore_errors=True)
+    try:
+        if os.path.isdir(target_dir):
+            os.rename(target_dir, current)
+    except OSError:
+        raise ValueError("Close the trainer before replacing it.")
+    try:
+        os.rename(older, target_dir)
+    except OSError:
+        if os.path.isdir(current):
+            os.rename(current, target_dir)
+        raise
+    if os.path.isdir(current):
+        os.rename(current, older)
+
+
+def download(download_url: str, page_url: str, target_dir: str, keep_older: bool = False) -> dict:
+    """Download a trainer into target_dir (replacing its contents) and return the exe path. With
+    keep_older the trainer it replaces is kept in older_dir."""
     _check_url(page_url)
     os.makedirs(os.path.dirname(target_dir), exist_ok=True)
     tmp_path = target_dir + ".part"
@@ -250,6 +275,12 @@ def download(download_url: str, page_url: str, target_dir: str) -> dict:
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
+    if keep_older and os.path.isdir(previous):
+        shutil.rmtree(older_dir(target_dir), ignore_errors=True)
+        try:
+            os.rename(previous, older_dir(target_dir))
+        except OSError:  # the new trainer is in place; only going back won't be possible
+            pass
     shutil.rmtree(previous, ignore_errors=True)
 
     return {"path": exe_path, "sha256": digest.hexdigest(), "size": size, "exeSha256": file_sha256(exe_path)}
