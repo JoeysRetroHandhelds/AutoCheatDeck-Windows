@@ -145,5 +145,6 @@ class SteamTest(unittest.TestCase):
         with open(os.path.join(self.steam, "config", "loginusers.vdf"), "w", encoding="utf-8") as f:
             f.write('"users" { "76561197960266962" { "MostRecent" "1" } "76561197960265729" { "MostRecent" "0" } }')
         mock.patch.stopall()
-        with mock.patch.object(steamcfg.steam, "find_steam_path", return_value=self.steam):
+        # Nobody signed in, whatever this PC's own Steam says.
+        with mock.patch.dict("sys.modules", {"winreg": None}):
             self.assertEqual(steamcfg.active_account(self.steam), "1234")

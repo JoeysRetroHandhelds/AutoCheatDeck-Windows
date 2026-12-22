@@ -441,15 +441,17 @@ class App:
             buttons.append(("Remove this game from the list", lambda: self.remove_manual_game(game)))
         for label, command in buttons:
             ttk.Button(self.detail, text=label, command=command).pack(fill="x", pady=4)
-        if has_trainer and game.source == "Steam" and self.app_dir:
-            self._steam_launch_controls(game)
+        # Still shown without a trainer while the option is on, so it can always be turned off.
+        if game.source == "Steam" and self.app_dir and (has_trainer or game.appid in self._steam_trainer_games):
+            self._steam_launch_controls(game, has_trainer)
 
-    def _steam_launch_controls(self, game: steam.Game) -> None:
+    def _steam_launch_controls(self, game: steam.Game, has_trainer: bool) -> None:
         on = tk.BooleanVar(value=game.appid in self._steam_trainer_games)
         ttk.Checkbutton(self.detail, text="Start the trainer when I play this game in Steam", variable=on,
                         command=lambda: self.toggle_steam_launch(game, on)).pack(anchor="w", pady=(12, 0))
-        ttk.Button(self.detail, text="Copy the Steam launch option",
-                   command=lambda: self.copy_steam_launch(game)).pack(fill="x", pady=4)
+        if has_trainer:
+            ttk.Button(self.detail, text="Copy the Steam launch option",
+                       command=lambda: self.copy_steam_launch(game)).pack(fill="x", pady=4)
 
     def copy_steam_launch(self, game: steam.Game) -> None:
         self.root.clipboard_clear()
@@ -600,8 +602,12 @@ class App:
 
         def done(detail: dict) -> None:
             self.set_status("")
-            latest = detail["versions"][0] if detail["versions"] else None
-            if not latest or latest["title"] == entry["title"]:
+            if not detail["versions"]:  # that's not "up to date": the page changed or lost its files
+                self.msg.showerror("AutoCheatDeck", "Couldn't check: no downloads were found on this trainer's "
+                                   "FLiNG page.", parent=self.root)
+                return
+            latest = detail["versions"][0]
+            if latest["title"] == entry["title"]:
                 # Nothing newer: accept this game version for the current trainer (clears the warning).
                 if library.game_updated(entry, game):
                     self.cfg.set_game(appid, dict(entry, gameBuild=game.build))
@@ -648,6 +654,9 @@ class App:
             shutil.rmtree(doomed, ignore_errors=True)
         self.cfg.set_game(appid, None)
         self._fill_list()
+        if appid in self._steam_trainer_games:
+            self.set_status("Trainer removed. Steam still starts this game through AutoCheatDeck: untick the box to "
+                            "stop that.")
 
     def _toggle_startup(self) -> None:
         if not self.startup_on.get():
@@ -984,16 +993,27 @@ class TrainerFinder(tk.Toplevel):
         elif name in ("left", "right") and widget is not None:
             (widget.tk_focusNext() if name == "right" else widget.tk_focusPrev()).focus_set()
 
-    def _latest(self, show: Callable[[Any], None]) -> Callable[[Any], None]:
-        """Wrap a result handler so it is dropped if the window closed or a newer request started."""
+    def _latest(self, *handlers: Callable[[Any], None]) -> list[Callable[[Any], None]]:
+        """Wrap one request's handlers so they are dropped if the window closed or a newer request
+        started."""
         self._request += 1
         request = self._request
 
-        def handler(result: Any) -> None:
-            if request == self._request and self.winfo_exists():
-                show(result)
+        def wrap(handler: Callable[[Any], None]) -> Callable[[Any], None]:
+            def wrapped(value: Any) -> None:
+                if request == self._request and self.winfo_exists():
+                    handler(value)
 
-        return handler
+            return wrapped
+
+        return [wrap(handler) for handler in handlers]
+
+    def _failed(self, error: Exception, heading: str) -> None:
+        """A lookup failed: say so in the window (not "Searching..." forever), then show the error."""
+        self.page = None
+        self.back.pack_forget()
+        self.heading.configure(text=heading)
+        self.app._bg_failed(error)
 
     def _show(self, heading: str, items: list[dict], empty: str) -> None:
         self.items = items
@@ -1015,8 +1035,11 @@ class TrainerFinder(tk.Toplevel):
             return
         self.heading.configure(text="Searching FLiNG...")
         self.items = []
-        self.app.run_bg(lambda: fling.search(query), self._latest(
-            lambda results: self._show("Pick the trainer for your game:", results, "No trainers found")))
+        self.listbox.delete(0, "end")
+        show, failed = self._latest(
+            lambda results: self._show("Pick the trainer for your game:", results, "No trainers found"),
+            lambda error: self._failed(error, "The search failed. Press Search to try again."))
+        self.app.run_bg(lambda: fling.search(query), show, on_error=failed)
 
     def choose(self) -> None:
         selection = self.listbox.curselection()
@@ -1027,13 +1050,18 @@ class TrainerFinder(tk.Toplevel):
             self.page = item
             self.back.pack(side="left")
             self.heading.configure(text="Loading versions...")
-            self.items = []
+            results, self.items = self.items, []
 
             def shown(detail: dict) -> None:
                 updated = " (updated {})".format(detail["lastUpdated"]) if detail["lastUpdated"] else ""
                 self._show("Pick a version" + updated + ":", detail["versions"], "No downloads on this page")
 
-            self.app.run_bg(lambda: fling.list_versions(item["url"]), self._latest(shown))
+            def failed(error: Exception) -> None:
+                self.items = results  # still listed: pick one to try again
+                self._failed(error, "Couldn't load that trainer's versions. Select it to try again.")
+
+            show, on_error = self._latest(shown, failed)
+            self.app.run_bg(lambda: fling.list_versions(item["url"]), show, on_error=on_error)
             return
         if self.app.msg.askyesno(
             "Download trainer?",
